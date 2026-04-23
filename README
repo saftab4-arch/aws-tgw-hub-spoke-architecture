@@ -1,0 +1,799 @@
+# AWS Transit Gateway — Hub-and-Spoke Architecture
+### 4-VPC Enterprise Network with Centralized SSM Access (No SSH, No Public IPs)
+
+![AWS](https://img.shields.io/badge/AWS-Transit%20Gateway-orange?style=flat-square&logo=amazon-aws)
+![VPCs](https://img.shields.io/badge/VPCs-4-blue?style=flat-square)
+![SSM](https://img.shields.io/badge/Access-SSM%20Only-green?style=flat-square)
+![Route53](https://img.shields.io/badge/DNS-Route%2053%20Private%20Zones-purple?style=flat-square)
+![Status](https://img.shields.io/badge/Status-Completed-success?style=flat-square)
+
+---
+
+## Table of Contents
+- [Project Overview](#project-overview)
+- [Architecture Diagram](#architecture-diagram)
+- [Why This Design](#why-this-design)
+- [IP Addressing Explained](#ip-addressing-explained)
+- [SSM Access Flow](#ssm-access-flow)
+- [Connectivity Matrix](#connectivity-matrix)
+- [Full Build — Step by Step](#full-build--step-by-step)
+- [Mistakes Made and How I Fixed Them](#mistakes-made-and-how-i-fixed-them)
+- [Test Results](#test-results)
+- [Cleanup](#cleanup)
+- [Key Learnings](#key-learnings)
+
+---
+
+## Project Overview
+
+Built a production-grade hub-and-spoke AWS network using Transit Gateway as the central router connecting 4 isolated VPCs. All EC2 instances are completely private — no public IPs, no SSH keys, no bastion hosts. Access is handled exclusively through AWS Systems Manager Session Manager with **centralized VPC endpoints** in the Shared Services VPC only (not one set per VPC — that is the enterprise pattern).
+
+**What makes this real-world:**
+- Centralized SSM endpoints (Option B) — one set of 3 endpoints serves all 4 VPCs through TGW
+- Route 53 Private Hosted Zones for DNS override across all VPCs
+- Explicit per-VPC CIDR rules (not lazy /8 shortcuts)
+- Proven security isolation — Dev cannot reach Prod or DB at the network level
+
+---
+
+## Architecture Diagram
+
+```
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │                         AWS Account — us-east-1                         │
+  │                                                                          │
+  │    ┌──────────────────┐           ┌──────────────────┐                  │
+  │    │    Prod VPC      │           │     DB VPC       │                  │
+  │    │  10.0.0.0/16     │           │  10.1.0.0/16     │                  │
+  │    │                  │           │                  │                  │
+  │    │  prod-ec2        │           │   db-ec2         │                  │
+  │    │  10.0.1.14       │           │   10.1.1.135     │                  │
+  │    └────────┬─────────┘           └────────┬─────────┘                  │
+  │             │ tgw-attach-prod              │ tgw-attach-db              │
+  │             │                              │                            │
+  │  · · · · · ·│· · · · · · · · · · · · · · ·│· · · · · · · · ·          │
+  │ ·            └──────────────┐  ┌───────────┘            ·              │
+  │ ·                           ▼  ▼                         ·              │
+  │ ·               ┌───────────────────────┐                ·              │
+  │ ·               │   Transit Gateway     │                ·              │
+  │ ·               │      (core-tgw)       │                ·              │
+  │ ·               │   Central Hub Router  │                ·              │
+  │ ·               └───────────┬───────────┘                ·              │
+  │ ·                           │                            ·              │
+  │ ·            ┌──────────────┴─────────────┐              ·              │
+  │  · · · · · · │· · · · · · · · · · · · · · │· · · · · · ·               │
+  │              │ tgw-attach-dev              │ tgw-attach-shared          │
+  │    ┌─────────┴──────────┐    ┌────────────┴──────────────────────┐     │
+  │    │      Dev VPC       │    │       Shared Services VPC         │     │
+  │    │    10.2.0.0/16     │    │         10.3.0.0/16               │     │
+  │    │                    │    │                                    │     │
+  │    │  dev-ec2           │    │  shared-ec2  10.3.1.200           │     │
+  │    │  10.2.1.157        │    │                                    │     │
+  │    │                    │    │  SSM VPC Endpoints:               │     │
+  │    │  [ISOLATED]        │    │  ┌────────────────────────────┐   │     │
+  │    │  Dev→Shared ✅     │    │  │ ssm-endpoint               │   │     │
+  │    │  Dev→Prod   ❌     │    │  │ ssmmessages-endpoint       │   │     │
+  │    │  Dev→DB     ❌     │    │  │ ec2messages-endpoint       │   │     │
+  │    │                    │    │  └─────────────┬──────────────┘   │     │
+  │    └────────────────────┘    │                │                  │     │
+  │                              │  Route 53 Private Hosted Zones:  │     │
+  │                              │  ssm.us-east-1.amazonaws.com     │     │
+  │                              │  ssmmessages.us-east-1.aws.com   │     │
+  │                              │  ec2messages.us-east-1.aws.com   │     │
+  │                              └────────────────┬──────────────────┘     │
+  │                                               │                        │
+  │                                               ▼                        │
+  │                                    AWS SSM Service                     │
+  │                                    (private — no internet)             │
+  └─────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## SSM Access Flow
+
+How a private EC2 with no public IP connects to AWS SSM through the centralized endpoint:
+
+```
+  YOU (Browser)
+       │
+       ▼
+  AWS Console → SSM Service
+                     ▲
+                     │
+              SSM VPC Endpoint
+              (Shared VPC only)
+              10.3.x.x
+                     ▲
+                     │ HTTPS port 443
+                     │
+              Transit Gateway
+               (core-tgw)
+                     ▲
+                     │
+        ┌────────────┼────────────┐
+        │            │            │
+    Prod EC2     DB EC2      Dev EC2
+   10.0.1.14   10.1.1.135  10.2.1.157
+  (calls OUT)  (calls OUT)  (calls OUT)
+
+  DNS Resolution Path:
+  ──────────────────────────────────────────────────────────
+  EC2 asks DNS: "where is ssm.us-east-1.amazonaws.com?"
+       │
+       ▼
+  Route 53 Private Hosted Zone (associated with all 4 VPCs)
+       │
+       ▼
+  Returns: 10.3.x.x  ← private endpoint IP in Shared VPC
+  NOT the public internet IP — that is the whole point
+       │
+       ▼
+  EC2 sends traffic to 10.3.x.x
+       │
+       ▼
+  Route table: "10.3.0.0/16 → core-tgw"
+       │
+       ▼
+  TGW routes to Shared VPC
+       │
+       ▼
+  SSM Endpoint → AWS SSM Service ✅
+```
+
+---
+
+## Why This Design
+
+### Why 4 Separate VPCs Instead of Subnets?
+
+Security works differently at VPC level vs subnet level. Subnets share the same route table and network boundary. Separate VPCs are **hard isolated by default**.
+
+```
+  Single VPC (wrong):
+  ┌──────────────────────────────────┐
+  │  Prod subnet ◄──────► DB subnet  │  Dev can reach DB via shared routing
+  │         ▲                        │
+  │  Dev subnet                      │
+  └──────────────────────────────────┘
+
+  Multi-VPC (correct):
+  ┌──────────┐   ┌──────────┐   ┌──────────┐
+  │ Prod VPC │   │  DB VPC  │   │ Dev VPC  │
+  │ isolated │   │ isolated │   │ isolated │
+  └────┬─────┘   └────┬─────┘   └────┬─────┘
+       └──────────────┼───────────────┘
+                 only via TGW
+              with explicit routes
+```
+
+### Why Transit Gateway Over VPC Peering?
+
+```
+  VPC Peering (does not scale):     Transit Gateway (scales):
+
+  Prod───DB                              Prod
+   │╲   ╱│                                │
+   │ ╲ ╱ │          DB ────────── TGW ────┤
+   │  ╳  │                                │
+   │ ╱ ╲ │                              Shared
+  Dev───Shared
+
+  6 connections to manage.          1 hub, 4 spokes.
+  Add a 5th VPC = 4 more peers.     Add a 5th VPC = 1 attachment.
+```
+
+### Why Centralized SSM Endpoints (Option B)?
+
+```
+  Option A: 3 endpoints × 4 VPCs = 12 endpoints (~$85/month)
+
+  Option B: 3 endpoints in Shared VPC only = 3 endpoints (~$21/month)
+            All other EC2s route SSM traffic through TGW to reach them.
+            This is how enterprises centralize egress.
+```
+
+---
+
+## IP Addressing Explained
+
+### Why 10.1.0.0/16 Not 10.0.1.0/24?
+
+Each VPC needs its own completely separate /16 block. The second octet changes per VPC:
+
+```
+  10.0.0.0/16  ← Prod VPC owns ALL of 10.0.x.x (65,536 IPs)
+  10.1.0.0/16  ← DB VPC owns ALL of 10.1.x.x
+  10.2.0.0/16  ← Dev VPC owns ALL of 10.2.x.x
+  10.3.0.0/16  ← Shared VPC owns ALL of 10.3.x.x
+
+  If you used 10.0.1.0/24 for DB — that address lives INSIDE
+  Prod's range (10.0.x.x). They overlap and TGW rejects it.
+```
+
+### CIDR Sizes
+
+```
+  /8  = 10.x.x.x       16 million IPs — too broad, covers all of 10.x.x.x
+  /16 = 10.0.x.x        65,536 IPs — VPC level
+  /24 = 10.0.1.x           256 IPs — subnet level (slice of the VPC)
+```
+
+### VPC and Subnet Layout
+
+| VPC | CIDR | Subnet | Subnet CIDR | AZ |
+|-----|------|--------|-------------|----|
+| prod-vpc | 10.0.0.0/16 | prod-private-subnet | 10.0.1.0/24 | us-east-1a |
+| db-vpc | 10.1.0.0/16 | db-private-subnet | 10.1.1.0/24 | us-east-1a |
+| dev-vpc | 10.2.0.0/16 | dev-private-subnet | 10.2.1.0/24 | us-east-1a |
+| shared-vpc | 10.3.0.0/16 | shared-private-subnet | 10.3.1.0/24 | us-east-1a |
+
+---
+
+## Connectivity Matrix
+
+| From \ To | Prod | DB | Dev | Shared |
+|-----------|------|----|-----|--------|
+| **Prod** | — | ✅ | ❌ | ✅ |
+| **DB** | ✅ | — | ❌ | ✅ |
+| **Dev** | ❌ | ❌ | — | ✅ |
+| **Shared** | ✅ | ✅ | ✅ | — |
+
+**Why Dev is blocked from Prod and DB:**
+No route exists in dev-rt for 10.0.x.x or 10.1.x.x. This is not a firewall rule — the road does not exist. Even if Dev is fully compromised, there is zero network path to production or database layers.
+
+---
+
+## Full Build — Step by Step
+
+---
+
+### Phase 1 — Create 4 VPCs
+
+**Location:** VPC → Your VPCs → Create VPC → select **VPC only**
+
+**Why "VPC only":** Gives manual control over every component. "VPC and more" auto-creates subnets, route tables, and gateways — we want to build each piece intentionally and understand what we are creating.
+
+| Name | IPv4 CIDR | Tenancy |
+|------|-----------|---------|
+| prod-vpc | 10.0.0.0/16 | Default |
+| db-vpc | 10.1.0.0/16 | Default |
+| dev-vpc | 10.2.0.0/16 | Default |
+| shared-vpc | 10.3.0.0/16 | Default |
+
+---
+
+### Phase 1B — Enable DNS on All 4 VPCs
+
+**Location:** VPC → Your VPCs → select VPC → Actions → Edit VPC settings
+
+Enable on every VPC:
+- ✅ Enable DNS resolution
+- ✅ Enable DNS hostnames
+
+**Why DNS resolution:** Turns the DNS server on inside the VPC. Without it no domain name resolves.
+
+**Why DNS hostnames:** Allows private endpoint DNS names to work. Without it `ssm.amazonaws.com` still resolves to the public internet IP even with an endpoint deployed.
+
+```
+  DNS resolution  = turning the phone on
+  DNS hostnames   = enabling the contacts directory
+
+  Both needed together. One without the other breaks private endpoint DNS.
+```
+
+---
+
+### Phase 1C — Create 1 Private Subnet Per VPC
+
+**Location:** VPC → Subnets → Create Subnet
+
+| Subnet Name | VPC | CIDR | AZ |
+|-------------|-----|------|----|
+| prod-private-subnet | prod-vpc | 10.0.1.0/24 | us-east-1a |
+| db-private-subnet | db-vpc | 10.1.1.0/24 | us-east-1a |
+| dev-private-subnet | dev-vpc | 10.2.1.0/24 | us-east-1a |
+| shared-private-subnet | shared-vpc | 10.3.1.0/24 | us-east-1a |
+
+**Why private (no IGW):** No Internet Gateway = no internet. Servers only reachable from each other through controlled TGW paths.
+
+**Why /24 inside /16:** VPC owns the full /16 (65,536 IPs). Subnet takes a small /24 slice (256 IPs). Leaves room to add more subnets later in different AZs without conflicts.
+
+---
+
+### Phase 2 — Create Transit Gateway
+
+**Location:** VPC → Transit Gateways → Create Transit Gateway
+
+| Field | Value | Why |
+|-------|-------|-----|
+| Name | core-tgw | |
+| ASN | 64512 | BGP identifier. Default is fine unless connecting to on-prem VPN that already uses this ASN |
+| DNS support | ✅ Enabled | EC2s in different VPCs can resolve each other's private DNS hostnames |
+| Default route table association | ✅ Enabled | All attachments auto-join the default TGW route table on creation |
+| Default route table propagation | ✅ Enabled | TGW automatically learns routes from attached VPCs |
+| Multicast support | ❌ Disabled | Not needed — fewer features = smaller attack surface |
+| Auto accept shared attachments | ❌ Disabled | Single account — not needed |
+| Transit Gateway CIDR blocks | Leave empty | Only needed for appliance mode or Connect attachments |
+
+Wait for state **Available** (3-5 minutes) before creating attachments.
+
+---
+
+### Phase 3 — Create TGW Attachments (4 total)
+
+**Location:** VPC → Transit Gateway Attachments → Create Transit Gateway Attachment
+
+**Why attachments separately?**
+TGW existing does not connect anything. An attachment is the ethernet cable between a VPC and TGW. AWS physically places an ENI inside your subnet — that ENI is TGW's foot inside your network.
+
+```
+  prod-vpc (10.0.1.0/24)
+      └── ENI 10.0.1.8  ← TGW attachment (physical foothold)
+               │
+          core-tgw
+               │
+      └── ENI 10.1.1.9  ← TGW attachment in DB VPC
+  db-vpc (10.1.1.0/24)
+```
+
+| Name | TGW | Type | VPC | Subnet |
+|------|-----|------|-----|--------|
+| tgw-attach-prod | core-tgw | VPC | prod-vpc | prod-private-subnet |
+| tgw-attach-db | core-tgw | VPC | db-vpc | db-private-subnet |
+| tgw-attach-dev | core-tgw | VPC | dev-vpc | dev-private-subnet |
+| tgw-attach-shared | core-tgw | VPC | shared-vpc | shared-private-subnet |
+
+Create all 4, then wait for all to show **Available**.
+
+---
+
+### Phase 4 — Configure VPC Route Tables
+
+**Location:** VPC → Route Tables → find by VPC column → rename → Routes tab → Edit routes
+
+TGW is the highway. Route tables are the road signs pointing traffic to the highway.
+
+**prod-rt:**
+
+| Destination | Target | Why |
+|-------------|--------|-----|
+| 10.0.0.0/16 | local | Auto-created — stays within VPC |
+| 10.1.0.0/16 | core-tgw | Prod → DB |
+| 10.2.0.0/16 | core-tgw | Prod sends to Dev (Dev cannot reply — no return route) |
+| 10.3.0.0/16 | core-tgw | Prod → Shared |
+
+**db-rt:**
+
+| Destination | Target | Why |
+|-------------|--------|-----|
+| 10.0.0.0/16 | core-tgw | DB → Prod |
+| 10.3.0.0/16 | core-tgw | DB → Shared |
+
+No 10.2 route — intentional. DB is most sensitive. Dev never reaches database.
+
+**dev-rt:**
+
+| Destination | Target | Why |
+|-------------|--------|-----|
+| 10.3.0.0/16 | core-tgw | Dev → Shared ONLY |
+
+Most restricted table. Dev gets one road — Shared Services.
+
+**shared-rt:**
+
+| Destination | Target | Why |
+|-------------|--------|-----|
+| 10.0.0.0/16 | core-tgw | Shared → Prod |
+| 10.1.0.0/16 | core-tgw | Shared → DB |
+| 10.2.0.0/16 | core-tgw | Shared → Dev |
+
+Shared can reach everyone — it logs, monitors, and serves all environments.
+
+---
+
+### Phase 5A — Create SSM Security Group
+
+**Location:** VPC → Security Groups → Create Security Group
+
+| Field | Value |
+|-------|-------|
+| Name | ssm-endpoints-sg |
+| VPC | shared-vpc |
+
+**Inbound rules — 4 explicit rules:**
+
+| Type | Port | Source | Description |
+|------|------|--------|-------------|
+| HTTPS | 443 | 10.0.0.0/16 | Prod VPC |
+| HTTPS | 443 | 10.1.0.0/16 | DB VPC |
+| HTTPS | 443 | 10.2.0.0/16 | Dev VPC |
+| HTTPS | 443 | 10.3.0.0/16 | Shared VPC |
+
+**Why 4 rules not /8:** Explicit rules = explicit intent. Auditable. If Dev VPC is removed, delete exactly one rule.
+
+**Why HTTPS not SSH:** EC2 instances call OUT to SSM on port 443. Nobody calls into EC2. Port 22 never opens.
+
+---
+
+### Phase 5B — Create 3 SSM VPC Endpoints (Shared VPC Only)
+
+**Location:** VPC → Endpoints → Create Endpoint → Type: Interface
+
+| Name | Service | VPC | Subnet | SG | DNS Enabled |
+|------|---------|-----|--------|-----|-------------|
+| ssm-endpoint | com.amazonaws.us-east-1.ssm | shared-vpc | shared-private-subnet | ssm-endpoints-sg | ✅ |
+| ssmmessages-endpoint | com.amazonaws.us-east-1.ssmmessages | shared-vpc | shared-private-subnet | ssm-endpoints-sg | ✅ |
+| ec2messages-endpoint | com.amazonaws.us-east-1.ec2messages | shared-vpc | shared-private-subnet | ssm-endpoints-sg | ✅ |
+
+**What each endpoint does:**
+
+```
+  ssm            = Registration desk
+                   Agent calls at boot: "I exist, register me"
+                   Also handles Parameter Store
+
+  ssmmessages    = Live terminal session traffic
+                   Every command you type goes through here
+                   Without it: Connect hangs forever
+
+  ec2messages    = Command delivery
+                   Handles Run Command and patch management
+                   Without it: automated commands fail
+```
+
+Remove the default SG — use only ssm-endpoints-sg.
+
+---
+
+### Phase 5C — Configure Route 53 Private Hosted Zones
+
+**Location:** Route 53 → Hosted Zones
+
+**Why this step exists:**
+
+```
+  Without Route 53 private zone:
+  EC2 → "where is ssm.us-east-1.amazonaws.com?"
+  Public DNS: "52.x.x.x" (internet)
+  EC2 tries internet → no IGW → BLOCKED → SSM offline
+
+  With Route 53 private zone:
+  EC2 → "where is ssm.us-east-1.amazonaws.com?"
+  Private zone: "10.3.x.x" (your endpoint)
+  EC2 → TGW → Shared VPC → endpoint → SSM ✅
+```
+
+For each zone, associate all 4 VPCs and ensure an A record (Alias) points to the matching endpoint:
+
+| Hosted Zone | A Record Target |
+|-------------|----------------|
+| ssm.us-east-1.amazonaws.com | ssm-endpoint |
+| ssmmessages.us-east-1.amazonaws.com | ssmmessages-endpoint |
+| ec2messages.us-east-1.amazonaws.com | ec2messages-endpoint |
+
+Note: shared-vpc is auto-associated when endpoints are created — AWS blocks you from adding it again (expected behavior).
+
+---
+
+### Phase 6A — Create IAM Role
+
+**Location:** IAM → Roles → Create Role → AWS service → EC2
+
+| Field | Value |
+|-------|-------|
+| Policy | AmazonSSMManagedInstanceCore |
+| Role name | ec2-ssm-role |
+
+Without this role the EC2 has zero AWS API permissions. SSM agent cannot register, cannot open sessions.
+
+---
+
+### Phase 6B — Launch 4 EC2 Instances
+
+**Location:** EC2 → Instances → Launch Instance
+
+| Field | Value | Why |
+|-------|-------|-----|
+| AMI | Amazon Linux 2023 | SSM agent pre-installed |
+| Instance type | t2.micro | Free tier |
+| Key pair | No key pair | SSM handles access — no SSH needed |
+| Auto-assign public IP | Disable | Fully private |
+| IAM instance profile | ec2-ssm-role | Required for SSM |
+
+Security Group per VPC (4 ICMP rules each):
+
+| Type | Source | Description |
+|------|--------|-------------|
+| All ICMP - IPv4 | 10.0.0.0/16 | Prod VPC |
+| All ICMP - IPv4 | 10.1.0.0/16 | DB VPC |
+| All ICMP - IPv4 | 10.2.0.0/16 | Dev VPC |
+| All ICMP - IPv4 | 10.3.0.0/16 | Shared VPC |
+
+| Instance | VPC | Subnet | SG |
+|----------|-----|--------|----|
+| prod-ec2 | prod-vpc | prod-private-subnet | prod-ec2-sg |
+| db-ec2 | db-vpc | db-private-subnet | db-ec2-sg |
+| dev-ec2 | dev-vpc | dev-private-subnet | dev-ec2-sg |
+| shared-ec2 | shared-vpc | shared-private-subnet | shared-ec2-sg |
+
+After launch — reboot all 4 instances so SSM agent restarts with working DNS.
+
+---
+
+## Mistakes Made and How I Fixed Them
+
+All real errors encountered during this build — documented for learning.
+
+---
+
+### Mistake 1 — DNS Not Enabled Before Creating Endpoints
+
+**Error:**
+```
+Enabling private DNS requires both enableDnsSupport and
+enableDnsHostnames VPC attributes set to true for vpc-xxx
+```
+
+**Cause:** Tried to create endpoint with DNS name enabled on shared-vpc which had DNS hostnames disabled by default.
+
+**Fix:** VPC → shared-vpc → Actions → Edit VPC settings → enable both DNS settings → retry endpoint creation.
+
+**Lesson:** Always enable both DNS settings on any VPC hosting Interface endpoints before creating them.
+
+---
+
+### Mistake 2 — IAM Role Not Attached on First prod-ec2 Launch
+
+**Symptom:** SSM showed "Not connected" with no option to connect.
+
+**Cause:** ec2-ssm-role not attached. The IAM instance profile field is in "Advanced details" — easy to miss.
+
+**Fix:** Terminated instance, relaunched with role attached.
+
+**Lesson:** IAM instance profile is the most commonly forgotten field. Always verify it before clicking Launch.
+
+---
+
+### Mistake 3 — Forgot ICMP Rules on prod-ec2 SG
+
+**Symptom:** Launched with empty security group — no inbound rules at all.
+
+**Fix:** EC2 → Security Groups → prod-ec2-sg → Edit inbound rules → added 4 ICMP rules. No reboot needed — SG changes apply instantly to running instances.
+
+**Lesson:** Security group changes are live. You can always edit rules after launch without restarting anything.
+
+---
+
+### Mistake 4 — SG Name Conflict When Relaunching prod-ec2
+
+**Error:**
+```
+The security group 'prod-ec2-sg' already exists for VPC vpc-xxx
+```
+
+**Cause:** Terminated instance but security groups survive instance termination. AWS keeps them around.
+
+**Fix:** Selected "Use existing security group" instead of creating new. The existing SG was reused.
+
+**Lesson:** Security groups outlive instances. When relaunching, reuse the existing SG.
+
+---
+
+### Mistake 5 — SSM Offline After All Infrastructure Was Ready
+
+**Symptom:** TGW working, endpoints Available, EC2s running — but SSM showed "Offline" on all instances.
+
+**Root cause:**
+```
+EC2 asks DNS: "where is ssm.us-east-1.amazonaws.com?"
+Public DNS returns: 52.x.x.x (internet IP)
+EC2 tries internet → no IGW → blocked → SSM agent gives up
+```
+
+**Fix:** Route 53 Private Hosted Zones — override public DNS so the SSM domain names resolve to the private endpoint IP in Shared VPC instead of the internet.
+
+**Lesson:** Centralized SSM endpoints require Route 53 private zones. DNS override is not optional for Option B architecture.
+
+---
+
+### Mistake 6 — Duplicate Hosted Zones
+
+**Error when trying to create ssmmessages zone:**
+```
+The VPC vpc-xxx has already been associated with hosted zone
+Z02651003BBJ2AN8XDQ6E with the same domain name
+```
+
+**Cause:** AWS silently auto-creates hosted zones when Interface endpoints are created with DNS enabled. Zone already existed and shared-vpc was already associated.
+
+**Fix:** Cleared filters in Route 53 → found all 3 auto-created zones → edited them to associate the other 3 VPCs → deleted manually created duplicate.
+
+**How to identify the correct zone vs duplicate:**
+- Correct (AWS auto-created): has SOA record + A record pointing to endpoint
+- Wrong (manually created): has NS + SOA only, no A record
+
+**Lesson:** Check Route 53 before manually creating hosted zones for SSM endpoints — AWS may have already created them.
+
+---
+
+### Mistake 7 — CNAME at Apex Error
+
+**Error:**
+```
+RRSet of type CNAME with DNS name ssm.us-east-1.amazonaws.com.
+is not permitted at apex in zone ssm.us-east-1.amazonaws.com.
+```
+
+**Cause:** Tried to create a CNAME record at the root of the hosted zone. CNAME at apex is forbidden by DNS standards.
+
+**Fix:** Used A record with Alias toggle ON. AWS Alias records work at apex without violating DNS rules and resolve to the endpoint private IP.
+
+**Lesson:** Never use CNAME at zone apex. Always use A record with Alias for AWS resources at root zone level.
+
+---
+
+### Mistake 8 — EC2s Launched Before DNS Was Configured
+
+**Symptom:** SSM stayed offline even after Route 53 zones were fully configured.
+
+**Cause:** EC2s booted before DNS was working. SSM agent tried to register at boot, failed, gave up. It does not automatically retry indefinitely.
+
+**Fix:** Rebooted all 4 EC2s. On reboot SSM agent restarts, DNS now resolves correctly, agent registers successfully, SSM shows Online.
+
+**Lesson:** Boot order matters. DNS and endpoints must be fully working before EC2s boot. If EC2s were launched early, reboot them after fixing DNS.
+
+---
+
+### Mistake 9 — prod-ec2 Had No ICMP Inbound Rules (Discovered Late)
+
+**Symptom:** During testing from shared-ec2, ping to prod (10.0.1.14) showed 100% packet loss. DB and Dev worked fine.
+
+**Root cause:** prod-ec2 was the instance that was terminated and relaunched due to Mistake 2 and 3. The final prod-ec2-sg had zero inbound rules — ICMP rules were never saved on it properly.
+
+**Fix:** EC2 → Security Groups → prod-ec2-sg → added all 4 ICMP rules. Ping worked immediately.
+
+**Lesson:** After any instance relaunch, verify the SG actually has the rules you expect. Do not assume.
+
+---
+
+## Test Results
+
+### From prod-ec2 (10.0.1.14)
+
+```bash
+$ hostname
+ip-10-0-1-14.ec2.internal
+
+$ ping 10.1.1.135 -c 4   # DB
+4 packets, 0% packet loss ✅
+
+$ ping 10.3.1.200 -c 4   # Shared
+4 packets, 0% packet loss ✅
+
+$ ping 10.2.1.157 -c 4   # Dev
+4 packets, 100% packet loss ❌ by design
+```
+
+### From dev-ec2 (10.2.1.157)
+
+```bash
+$ hostname
+ip-10-2-1-157.ec2.internal
+
+$ ping 10.3.1.200 -c 4   # Shared
+4 packets, 0% packet loss ✅
+
+$ ping 10.1.1.135 -c 4   # DB
+4 packets, 100% packet loss ❌ by design
+
+$ ping 10.0.1.14 -c 4    # Prod
+4 packets, 100% packet loss ❌ by design
+```
+
+### From db-ec2 (10.1.1.135)
+
+```bash
+$ hostname
+ip-10-1-1-135.ec2.internal
+
+$ ping 10.0.1.14 -c 4    # Prod
+4 packets, 0% packet loss ✅
+
+$ ping 10.3.1.200 -c 4   # Shared
+4 packets, 0% packet loss ✅
+
+$ ping 10.2.1.157 -c 4   # Dev
+4 packets, 100% packet loss ❌ by design
+```
+
+### From shared-ec2 (10.3.1.200)
+
+```bash
+$ hostname
+ip-10-3-1-200.ec2.internal
+
+$ ping 10.0.1.14 -c 4    # Prod
+4 packets, 0% packet loss ✅
+
+$ ping 10.1.1.135 -c 4   # DB
+4 packets, 0% packet loss ✅
+
+$ ping 10.2.1.157 -c 4   # Dev
+4 packets, 0% packet loss ✅
+```
+
+### Summary
+
+```
+  Prod  → DB      ✅    Prod  → Dev    ❌
+  Prod  → Shared  ✅    DB    → Dev    ❌
+  DB    → Prod    ✅    Dev   → Prod   ❌
+  DB    → Shared  ✅    Dev   → DB     ❌
+  Dev   → Shared  ✅
+  Shared → ALL    ✅
+
+  Every result matches the intended design exactly.
+```
+
+---
+
+## Cleanup
+
+Delete in this exact order to avoid dependency errors:
+
+```
+1.  EC2 Instances     → terminate all 4 → wait for Terminated state
+2.  VPC Endpoints     → delete all 3 → wait for Deleted state
+3.  Route 53 Zones    → delete A record inside each zone first
+                        then delete the zone
+4.  TGW Attachments   → delete all 4 → wait for Deleted state
+5.  Transit Gateway   → delete core-tgw → wait 3-5 mins
+6.  Security Groups   → delete prod-ec2-sg, db-ec2-sg, dev-ec2-sg,
+                        shared-ec2-sg, ssm-endpoints-sg
+7.  Subnets           → delete all 4 private subnets
+8.  VPCs              → delete prod-vpc, db-vpc, dev-vpc, shared-vpc
+                        DO NOT delete the default VPC
+9.  IAM Role          → delete ec2-ssm-role
+```
+
+**Why delete A records before zones:**
+AWS blocks zone deletion if it contains custom records. NS and SOA are auto-created defaults and ignored. The A record you added is custom — must be manually removed first.
+
+**Why never delete the default VPC:**
+Every AWS account has a default VPC per region. Some services depend on it. Deleting it requires AWS support to restore.
+
+---
+
+## Key Learnings
+
+**1. Boot order matters in complex architectures.**
+DNS must be working before EC2s boot. SSM agent tries at startup and gives up if it fails. Reboot fixes it after DNS is configured.
+
+**2. Centralized endpoints need Route 53.**
+Without DNS override, EC2s try to reach SSM on the public internet. Private VPCs have no internet path. Route 53 private zones redirect the traffic to the private endpoint IP.
+
+**3. Security Groups are the second layer.**
+Routing controls the path. Security Groups control what is allowed on that path. Both must be correct. Perfect routing with wrong SG rules = broken communication.
+
+**4. Explicit CIDR rules over shortcuts.**
+Four separate /16 rules instead of one /8 shortcut takes more time but gives precise control and clean audit trails.
+
+**5. TGW attachments are physical ENIs.**
+Not logical connections — AWS places a real network interface inside your subnet with a real IP address. That is how TGW physically enters your VPC.
+
+**6. SSM is the modern bastion replacement.**
+No public IP, no port 22, no key file. Every session logged via CloudTrail. Every serious cloud security team has eliminated bastion hosts.
+
+**7. AWS creates resources silently.**
+Interface endpoints auto-create hosted zones. Route tables auto-create local routes. Know what AWS creates vs what you must create — avoids duplicate resource errors.
+
+**8. Security groups survive instance termination.**
+Deleting an EC2 does not delete its security group. Relaunch with the same SG name fails — reuse the existing one instead.
+
+---
+
+## Author
+
+**Syed Basit Aftab**
+[GitHub](https://github.com/saftab4-arch)
